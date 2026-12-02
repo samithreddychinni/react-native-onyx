@@ -60,7 +60,17 @@ function init({
         // a single write. We process it synchronously, grouping collection members so each affected
         // collection is notified once (mirroring the local mergeCollection batching) instead of
         // re-delivering the whole collection per member.
-        Storage.keepInstancesSync?.((pairs) => {
+        Storage.keepInstancesSync?.(function applyOtherInstanceChanges(changedPairs) {
+            // A value read while this tab is writing or clearing the same key can be older than that write, so read it
+            // again once the write settles. This also stops a running Onyx.clear() from overwriting another tab's write.
+            const keysToReadAgain = changedPairs.map(([key]) => key).filter((key) => PendingWrites.getPendingWritesForKey(key).length > 0);
+            if (keysToReadAgain.length > 0) {
+                const pendingWrites = keysToReadAgain.flatMap((key) => PendingWrites.getPendingWritesForKey(key));
+                Promise.all(pendingWrites.map((pendingWrite) => pendingWrite.catch(() => undefined)))
+                    .then(() => Storage.multiGet(keysToReadAgain))
+                    .then(applyOtherInstanceChanges);
+            }
+            const pairs = keysToReadAgain.length > 0 ? changedPairs.filter(([key]) => !keysToReadAgain.includes(key)) : changedPairs;
             const individual: Array<[OnyxKey, OnyxEntry<KeyValueMapping[OnyxKey]>]> = [];
             const collectionBatches = new Map<string, {partial: NonUndefined<OnyxCollection<KeyValueMapping[OnyxKey]>>; previous: NonUndefined<OnyxCollection<KeyValueMapping[OnyxKey]>>}>();
 
@@ -248,6 +258,11 @@ function connectWithoutView<TKey extends OnyxKey>(connectOptions: ConnectOptions
     return connect(connectOptions);
 }
 
+// Writes wait for a running Onyx.clear(), so the clear can never overwrite a write issued while it runs.
+function afterClear<T>(write: () => Promise<T>): Promise<T> {
+    return PendingWrites.afterGlobalWrites(() => OnyxUtils.afterInit(write));
+}
+
 /**
  * Write a value to our store with the given key
  *
@@ -258,7 +273,7 @@ function connectWithoutView<TKey extends OnyxKey>(connectOptions: ConnectOptions
 function set<TKey extends OnyxKey>(key: TKey, value: OnyxSetInput<TKey>, options?: SetOptions): Promise<void> {
     return PendingWrites.trackPendingWrite(
         key,
-        OnyxUtils.afterInit(() => OnyxUtils.setWithRetry({key, value, options})),
+        afterClear(() => OnyxUtils.setWithRetry({key, value, options})),
     );
 }
 
@@ -272,7 +287,7 @@ function set<TKey extends OnyxKey>(key: TKey, value: OnyxSetInput<TKey>, options
 function multiSet(data: OnyxMultiSetInput): Promise<void> {
     return PendingWrites.trackPendingWrite(
         Object.keys(data),
-        OnyxUtils.afterInit(() => OnyxUtils.multiSetWithRetry(data)),
+        afterClear(() => OnyxUtils.multiSetWithRetry(data)),
     );
 }
 
@@ -295,7 +310,7 @@ function multiSet(data: OnyxMultiSetInput): Promise<void> {
 function merge<TKey extends OnyxKey>(key: TKey, changes: OnyxMergeInput<TKey>): Promise<void> {
     return PendingWrites.trackPendingWrite(
         key,
-        OnyxUtils.afterInit(() => {
+        afterClear(() => {
             const skippableCollectionMemberIDs = OnyxUtils.getSkippableCollectionMemberIDs();
             if (skippableCollectionMemberIDs.size) {
                 try {
@@ -408,7 +423,7 @@ function merge<TKey extends OnyxKey>(key: TKey, changes: OnyxMergeInput<TKey>): 
 function mergeCollection<TKey extends CollectionKeyBase>(collectionKey: TKey, collection: OnyxMergeCollectionInput<TKey>): Promise<void> {
     return PendingWrites.trackPendingWrite(
         Object.keys(collection),
-        OnyxUtils.afterInit(() => OnyxUtils.mergeCollectionWithPatches({collectionKey, collection})),
+        afterClear(() => OnyxUtils.mergeCollectionWithPatches({collectionKey, collection})),
     );
 }
 
@@ -434,16 +449,7 @@ function mergeCollection<TKey extends CollectionKeyBase>(collectionKey: TKey, co
  * @param keysToPreserve is a list of ONYXKEYS that should not be cleared with the rest of the data
  */
 function clear(keysToPreserve: OnyxKey[] = []): Promise<void> {
-    // Writes can land while storage clears (e.g. a new sign-in's session), so record them to avoid clobbering them.
-    // Matching on values instead would confuse them with reads refilling the cache from storage.
-    const keysWrittenDuringClear = new Set<OnyxKey>();
-    const removeWriteListener = PendingWrites.addWriteListener((keys) => {
-        for (const key of keys) {
-            keysWrittenDuringClear.add(key);
-        }
-    });
-
-    const clearPromise = PendingWrites.trackPendingGlobalWrite(
+    return PendingWrites.trackPendingGlobalWrite(
         OnyxUtils.afterInit(() => {
             const pendingMergeEntries = OnyxUtils.getPendingMergeEntries(keysToPreserve);
             const defaultKeyStates = OnyxUtils.getDefaultKeyStates();
@@ -464,17 +470,6 @@ function clear(keysToPreserve: OnyxKey[] = []): Promise<void> {
 
                     const allKeys = new Set([...cachedKeys, ...initialKeys]);
 
-                    // A write issued before the reset below is overwritten by it, so only a cache value that differs from
-                    // what clear set counts as a write that landed after the reset.
-                    const valuesSetByClear: KeyValueMapping = {};
-                    const wasWrittenDuringClear = (key: OnyxKey): boolean => {
-                        if (!keysWrittenDuringClear.has(key) || !(key in valuesSetByClear)) {
-                            return false;
-                        }
-                        const currentValue = cache.get(key);
-                        return currentValue !== undefined && currentValue !== valuesSetByClear[key];
-                    };
-
                     OnyxUtils.cancelPendingMerges(pendingMergeEntries);
 
                     // The only keys that should not be cleared are:
@@ -494,7 +489,6 @@ function clear(keysToPreserve: OnyxKey[] = []): Promise<void> {
                         if (!isKeyToPreserve) {
                             const oldValue = cache.get(key);
                             const newValue = OnyxUtils.getNullFreeDefaultKeyState(key);
-                            valuesSetByClear[key] = newValue;
                             if (newValue !== oldValue) {
                                 cache.set(key, newValue);
 
@@ -531,49 +525,31 @@ function clear(keysToPreserve: OnyxKey[] = []): Promise<void> {
                             }, {}),
                     );
 
-                    // Remove only the items that we want cleared from storage, and reset others to default
+                    // Remove only the items that we want cleared from storage, and reset others to default.
+                    // Both are issued now, so another tab's write issued after this lands after them in storage.
                     for (const key of keysToBeClearedFromStorage) cache.drop(key);
-                    return Storage.removeItems(keysToBeClearedFromStorage)
-                        .then(() => {
-                            // Save written keys again in case `removeItems` deleted them after they were stored.
-                            const writtenKeyValuePairs = Object.keys(valuesSetByClear)
-                                .filter((key) => !OnyxKeys.isRamOnlyKey(key) && wasWrittenDuringClear(key))
-                                .map((key): [OnyxKey, OnyxValue<OnyxKey>] => [key, cache.get(key)]);
-                            return Storage.multiSet([...defaultKeyValuePairs.filter(([key]) => !wasWrittenDuringClear(key)), ...writtenKeyValuePairs]);
-                        })
-                        .then(() => {
-                            DevTools.clearState(keysToPreserve);
+                    const removeItemsPromise = Storage.removeItems(keysToBeClearedFromStorage);
+                    const resetDefaults = () => Storage.multiSet(defaultKeyValuePairs);
+                    // A full store may fit the defaults only after the removal frees space.
+                    return Promise.all([removeItemsPromise, resetDefaults().catch(() => removeItemsPromise.then(resetDefaults))]).then(() => {
+                        DevTools.clearState(keysToPreserve);
 
-                            onyxSubscriptionManager.resetCacheMissReports();
+                        onyxSubscriptionManager.resetCacheMissReports();
 
-                            // Notify the subscribers for each key/value group so they can receive the new values.
-                            // Keys written during the clear are skipped, their subscribers already have the newer value.
-                            for (const [key, value] of Object.entries(keyValuesToResetIndividually)) {
-                                if (wasWrittenDuringClear(key)) {
-                                    continue;
-                                }
-                                OnyxUtils.notifyKey(key, value);
-                            }
-                            for (const [key, value] of Object.entries(keyValuesToResetAsCollection)) {
-                                const writtenMemberKeys = Object.keys(value.newValues).filter(wasWrittenDuringClear);
-                                for (const memberKey of writtenMemberKeys) {
-                                    delete value.newValues[memberKey];
-                                    delete value.oldValues[memberKey];
-                                }
-                                if (Object.keys(value.newValues).length === 0) {
-                                    continue;
-                                }
-                                OnyxUtils.notifyCollection(key, value.newValues, value.oldValues);
-                            }
-                        });
+                        // Notify the subscribers for each key/value group so they can receive the new values
+                        for (const [key, value] of Object.entries(keyValuesToResetIndividually)) {
+                            OnyxUtils.notifyKey(key, value);
+                        }
+                        for (const [key, value] of Object.entries(keyValuesToResetAsCollection)) {
+                            OnyxUtils.notifyCollection(key, value.newValues, value.oldValues);
+                        }
+                    });
                 })
                 .then(() => undefined);
 
             return cache.captureTask(TASK.CLEAR, promise) as Promise<void>;
         }),
     );
-    clearPromise.then(removeWriteListener, removeWriteListener);
-    return clearPromise;
 }
 
 /**
@@ -595,7 +571,7 @@ function update<TKey extends OnyxKey>(data: Array<OnyxUpdate<TKey>>): Promise<vo
             }
             return updateItem.key;
         }),
-        OnyxUtils.afterInit(() => {
+        afterClear(() => {
             // The queue of operations within a single `update` call in the format of <item key - list of operations updating the item>.
             // This allows us to batch the operations per item and merge them into one operation in the order they were requested.
             const updateQueue: Record<OnyxKey, Array<OnyxValue<OnyxKey>>> = {};
@@ -755,7 +731,7 @@ function update<TKey extends OnyxKey>(data: Array<OnyxUpdate<TKey>>): Promise<vo
 function setCollection<TKey extends CollectionKeyBase>(collectionKey: TKey, collection: OnyxSetCollectionInput<TKey>): Promise<void> {
     return PendingWrites.trackPendingWrite(
         Object.keys(collection),
-        OnyxUtils.afterInit(() => OnyxUtils.setCollectionWithRetry({collectionKey, collection})),
+        afterClear(() => OnyxUtils.setCollectionWithRetry({collectionKey, collection})),
     );
 }
 
