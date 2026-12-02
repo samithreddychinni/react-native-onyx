@@ -1696,22 +1696,22 @@ describe('Onyx', () => {
         expect(callback.mock.calls.at(-1)?.[0]).toEqual({[snapshot1]: {data: {[cat]: {name: 'Kitty'}}}});
     });
 
-    it('should not recreate a snapshot that a clear in the same update removed', async () => {
+    it.each([
+        ['after', 'the write'],
+        ['before', 'the write'],
+    ])('should not recreate a snapshot that a clear %s %s in the same update removed', async (clearPosition) => {
         const cat = `${ONYX_KEYS.COLLECTION.ANIMALS}cat`;
         const snapshot1 = `${ONYX_KEYS.COLLECTION.SNAPSHOT}1`;
-
         // Given a loaded snapshot that holds a key
         await Onyx.set(cat, {name: 'Fluffy'});
         await Onyx.set(snapshot1, {search: {count: 1}, data: {[cat]: {name: 'Fluffy'}}});
-
-        // When one update writes that key and clears Onyx, as the CloseAccount response does
-        await Onyx.update([
-            {onyxMethod: Onyx.METHOD.SET, key: cat, value: {name: 'Kitty'}},
-            {onyxMethod: Onyx.METHOD.CLEAR, key: undefined, value: undefined} as unknown as OnyxUpdate<OnyxKey>,
-        ]);
-
-        // Then the snapshot stays cleared instead of coming back as data without its search info
+        // When one update writes that key and clears Onyx, as the CloseAccount response does, in either order
+        const write: OnyxUpdate<OnyxKey> = {onyxMethod: Onyx.METHOD.SET, key: cat, value: {name: 'Kitty'}};
+        const clearItem = {onyxMethod: Onyx.METHOD.CLEAR, key: undefined, value: undefined} as unknown as OnyxUpdate<OnyxKey>;
+        await Onyx.update(clearPosition === 'after' ? [write, clearItem] : [clearItem, write]);
+        // Then the snapshot stays cleared in the cache and in storage, instead of coming back as data without its search info
         expect(await Onyx.get(snapshot1)).toBeUndefined();
+        expect(await StorageMock.getItem(snapshot1)).toBeFalsy();
     });
 
     describe('update', () => {
