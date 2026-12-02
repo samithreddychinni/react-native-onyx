@@ -1060,7 +1060,12 @@ function updateSnapshots<TKey extends OnyxKey>(data: Array<OnyxUpdate<TKey>>, me
             continue;
         }
 
-        promises.push(() => mergeFn(snapshotEntryKey, {data: updatedData}));
+        promises.push(() => {
+            // A clear (in this update or a separate call) removes the snapshot; merging into it then would bring it back as data without its search info
+            const mergeIfSnapshotStillExists = () => (cache.get(snapshotEntryKey) ? mergeFn(snapshotEntryKey, {data: updatedData}) : Promise.resolve());
+            const pendingClear = cache.getTaskPromise(TASK.CLEAR);
+            return pendingClear ? pendingClear.then(mergeIfSnapshotStillExists) : mergeIfSnapshotStillExists();
+        });
     }
 
     return promises;
