@@ -729,12 +729,17 @@ function update<TKey extends OnyxKey>(data: Array<OnyxUpdate<TKey>>): Promise<vo
                 }
             }
 
-            const snapshotPromises = OnyxUtils.updateSnapshots(data, merge);
+            return clearPromise
+                .then(() => {
+                    // Read the snapshots only after a clear in this batch has removed them, or their merges bring back deleted snapshots
+                    const snapshotPromises = OnyxUtils.updateSnapshots(data, merge);
 
-            // We need to run the snapshot updates before the other updates so the snapshot data can be updated before the loading state in the snapshot
-            const finalPromises = snapshotPromises.concat(promises);
+                    // We need to run the snapshot updates before the other updates so the snapshot data can be updated before the loading state in the snapshot
+                    const finalPromises = snapshotPromises.concat(promises);
 
-            return clearPromise.then(() => Promise.all(finalPromises.map((p) => p()))).then(() => undefined);
+                    return Promise.all(finalPromises.map((p) => p()));
+                })
+                .then(() => undefined);
         }),
     );
 }
